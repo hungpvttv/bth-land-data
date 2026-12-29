@@ -1,0 +1,70 @@
+name: Connection check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check source connection
+        env:
+          SOURCE_URL: ${{ secrets.LAND_DATA_SOURCE_URL }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import sys
+          import time
+          import urllib.request
+          import urllib.error
+
+          url = os.environ.get("SOURCE_URL", "").strip()
+          if not url:
+              print("CONFIG_ERROR: Missing repository secret LAND_DATA_SOURCE_URL.")
+              sys.exit(1)
+
+          request = urllib.request.Request(
+              url,
+              headers={"User-Agent": "BTH-Land-Data-Connection-Check/1.0",
+                       "Accept": "application/json"}
+          )
+
+          started = time.monotonic()
+          try:
+              with urllib.request.urlopen(request, timeout=25) as response:
+                  elapsed = round((time.monotonic() - started) * 1000)
+                  body = response.read()
+                  print(f"HTTP_STATUS: {response.status}")
+                  print(f"ELAPSED_MS: {elapsed}")
+                  print(f"CONTENT_TYPE: {response.headers.get('Content-Type', 'unknown')}")
+                  try:
+                      payload = json.loads(body)
+                  except (UnicodeDecodeError, json.JSONDecodeError):
+                      print("JSON_VALID: false")
+                      sys.exit(1)
+
+                  print("JSON_VALID: true")
+                  if isinstance(payload, dict) and payload.get("success") is True:
+                      print("API_SUCCESS_FLAG: true")
+                  elif isinstance(payload, dict) and payload.get("success") is False:
+                      print("API_SUCCESS_FLAG: false")
+                      sys.exit(1)
+                  else:
+                      print("API_SUCCESS_FLAG: not provided")
+          except urllib.error.HTTPError as error:
+              elapsed = round((time.monotonic() - started) * 1000)
+              print(f"HTTP_STATUS: {error.code}")
+              print(f"ELAPSED_MS: {elapsed}")
+              print("REQUEST_RESULT: HTTP error")
+              sys.exit(1)
+          except Exception as error:
+              elapsed = round((time.monotonic() - started) * 1000)
+              print(f"ELAPSED_MS: {elapsed}")
+              print(f"REQUEST_RESULT: {type(error).__name__}")
+              sys.exit(1)
+          PY
