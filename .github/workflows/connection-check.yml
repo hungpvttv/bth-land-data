@@ -11,17 +11,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - name: Check source connection
+      - name: Check source connection with diagnostics
         env:
           SOURCE_URL: ${{ secrets.LAND_DATA_SOURCE_URL }}
         run: |
           python - <<'PY'
           import json
           import os
+          import socket
           import sys
           import time
-          import urllib.request
           import urllib.error
+          import urllib.request
 
           url = os.environ.get("SOURCE_URL", "").strip()
           if not url:
@@ -30,18 +31,23 @@ jobs:
 
           request = urllib.request.Request(
               url,
-              headers={"User-Agent": "BTH-Land-Data-Connection-Check/1.0",
-                       "Accept": "application/json"}
+              headers={
+                  "User-Agent": "BTH-Land-Data-Connection-Check/1.1",
+                  "Accept": "application/json",
+                  "Connection": "close",
+              },
           )
 
           started = time.monotonic()
           try:
-              with urllib.request.urlopen(request, timeout=25) as response:
-                  elapsed = round((time.monotonic() - started) * 1000)
+              with urllib.request.urlopen(request, timeout=35) as response:
                   body = response.read()
+                  elapsed = round((time.monotonic() - started) * 1000)
                   print(f"HTTP_STATUS: {response.status}")
                   print(f"ELAPSED_MS: {elapsed}")
                   print(f"CONTENT_TYPE: {response.headers.get('Content-Type', 'unknown')}")
+                  print(f"RESPONSE_BYTES: {len(body)}")
+
                   try:
                       payload = json.loads(body)
                   except (UnicodeDecodeError, json.JSONDecodeError):
@@ -56,15 +62,35 @@ jobs:
                       sys.exit(1)
                   else:
                       print("API_SUCCESS_FLAG: not provided")
+
           except urllib.error.HTTPError as error:
               elapsed = round((time.monotonic() - started) * 1000)
               print(f"HTTP_STATUS: {error.code}")
               print(f"ELAPSED_MS: {elapsed}")
-              print("REQUEST_RESULT: HTTP error")
+              print("REQUEST_RESULT: HTTP error response received")
               sys.exit(1)
+
+          except urllib.error.URLError as error:
+              elapsed = round((time.monotonic() - started) * 1000)
+              reason = error.reason
+              print(f"ELAPSED_MS: {elapsed}")
+              print(f"URL_ERROR_REASON_TYPE: {type(reason).__name__}")
+              if isinstance(reason, socket.gaierror):
+                  print(f"NETWORK_DIAGNOSIS: DNS resolution failure (errno={reason.errno})")
+              elif isinstance(reason, (TimeoutError, socket.timeout)):
+                  print("NETWORK_DIAGNOSIS: Connection or response timed out")
+              elif isinstance(reason, ConnectionRefusedError):
+                  print("NETWORK_DIAGNOSIS: Remote connection refused")
+              elif isinstance(reason, OSError):
+                  print(f"NETWORK_DIAGNOSIS: Operating-system network error (errno={reason.errno})")
+              else:
+                  print("NETWORK_DIAGNOSIS: URL/network layer failure; inspect reason type above")
+              sys.exit(1)
+
           except Exception as error:
               elapsed = round((time.monotonic() - started) * 1000)
               print(f"ELAPSED_MS: {elapsed}")
-              print(f"REQUEST_RESULT: {type(error).__name__}")
+              print(f"UNEXPECTED_ERROR_TYPE: {type(error).__name__}")
+              print("NETWORK_DIAGNOSIS: Unexpected error during request or response parsing")
               sys.exit(1)
           PY
