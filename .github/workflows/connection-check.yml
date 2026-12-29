@@ -9,9 +9,9 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 3
     steps:
-      - name: Check source connection with diagnostics
+      - name: Diagnose DNS TCP TLS and HTTP
         env:
           SOURCE_URL: ${{ secrets.LAND_DATA_SOURCE_URL }}
         run: |
@@ -19,8 +19,10 @@ jobs:
           import json
           import os
           import socket
+          import ssl
           import sys
           import time
+          from urllib.parse import urlsplit
           import urllib.error
           import urllib.request
 
@@ -29,68 +31,81 @@ jobs:
               print("CONFIG_ERROR: Missing repository secret LAND_DATA_SOURCE_URL.")
               sys.exit(1)
 
+          parsed = urlsplit(url)
+          if parsed.scheme != "https" or not parsed.hostname:
+              print("CONFIG_ERROR: Secret must contain a valid HTTPS URL.")
+              sys.exit(1)
+
+          host = parsed.hostname
+          port = parsed.port or 443
+          print("DIAGNOSTIC_TARGET: HTTPS endpoint (URL and query withheld)")
+          print(f"TARGET_PORT: {port}")
+
+          # Stage 1: DNS
+          try:
+              dns_started = time.monotonic()
+              records = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+              ips = sorted({item[4][0] for item in records})
+              print(f"DNS_RESULT: success ({len(ips)} address(es))")
+              print(f"DNS_ADDRESSES: {', '.join(ips)}")
+              print(f"DNS_ELAPSED_MS: {round((time.monotonic()-dns_started)*1000)}")
+          except Exception as exc:
+              print(f"DNS_RESULT: failed ({type(exc).__name__}; errno={getattr(exc, 'errno', 'n/a')})")
+              sys.exit(1)
+
+          # Stage 2: TCP
+          tcp_sock = None
+          try:
+              tcp_started = time.monotonic()
+              tcp_sock = socket.create_connection((host, port), timeout=12)
+              print("TCP_RESULT: connected")
+              print(f"TCP_ELAPSED_MS: {round((time.monotonic()-tcp_started)*1000)}")
+          except Exception as exc:
+              print(f"TCP_RESULT: failed ({type(exc).__name__}; errno={getattr(exc, 'errno', 'n/a')})")
+              sys.exit(1)
+
+          # Stage 3: TLS
+          try:
+              tls_started = time.monotonic()
+              context = ssl.create_default_context()
+              with context.wrap_socket(tcp_sock, server_hostname=host) as tls_sock:
+                  print("TLS_RESULT: handshake successful")
+                  print(f"TLS_VERSION: {tls_sock.version()}")
+                  print(f"TLS_ELAPSED_MS: {round((time.monotonic()-tls_started)*1000)}")
+          except Exception as exc:
+              print(f"TLS_RESULT: failed ({type(exc).__name__}; {str(exc)[:180]})")
+              sys.exit(1)
+
+          # Stage 4: HTTP request to the exact API URL
           request = urllib.request.Request(
               url,
               headers={
-                  "User-Agent": "BTH-Land-Data-Connection-Check/1.1",
+                  "User-Agent": "BTH-Land-Data-Network-Diagnostic/1.2",
                   "Accept": "application/json",
                   "Connection": "close",
               },
           )
-
-          started = time.monotonic()
+          http_started = time.monotonic()
           try:
-              with urllib.request.urlopen(request, timeout=35) as response:
+              with urllib.request.urlopen(request, timeout=20) as response:
                   body = response.read()
-                  elapsed = round((time.monotonic() - started) * 1000)
-                  print(f"HTTP_STATUS: {response.status}")
-                  print(f"ELAPSED_MS: {elapsed}")
-                  print(f"CONTENT_TYPE: {response.headers.get('Content-Type', 'unknown')}")
-                  print(f"RESPONSE_BYTES: {len(body)}")
-
+                  print(f"HTTP_RESULT: response received (status={response.status})")
+                  print(f"HTTP_ELAPSED_MS: {round((time.monotonic()-http_started)*1000)}")
+                  print(f"HTTP_RESPONSE_BYTES: {len(body)}")
                   try:
                       payload = json.loads(body)
+                      print("JSON_RESULT: valid")
+                      if isinstance(payload, dict) and "success" in payload:
+                          print(f"API_SUCCESS_FLAG: {str(payload['success']).lower()}")
                   except (UnicodeDecodeError, json.JSONDecodeError):
-                      print("JSON_VALID: false")
+                      print("JSON_RESULT: invalid or non-JSON response")
                       sys.exit(1)
-
-                  print("JSON_VALID: true")
-                  if isinstance(payload, dict) and payload.get("success") is True:
-                      print("API_SUCCESS_FLAG: true")
-                  elif isinstance(payload, dict) and payload.get("success") is False:
-                      print("API_SUCCESS_FLAG: false")
-                      sys.exit(1)
-                  else:
-                      print("API_SUCCESS_FLAG: not provided")
-
-          except urllib.error.HTTPError as error:
-              elapsed = round((time.monotonic() - started) * 1000)
-              print(f"HTTP_STATUS: {error.code}")
-              print(f"ELAPSED_MS: {elapsed}")
-              print("REQUEST_RESULT: HTTP error response received")
+          except urllib.error.HTTPError as exc:
+              print(f"HTTP_RESULT: HTTP error response received (status={exc.code})")
+              print(f"HTTP_ELAPSED_MS: {round((time.monotonic()-http_started)*1000)}")
               sys.exit(1)
-
-          except urllib.error.URLError as error:
-              elapsed = round((time.monotonic() - started) * 1000)
-              reason = error.reason
-              print(f"ELAPSED_MS: {elapsed}")
-              print(f"URL_ERROR_REASON_TYPE: {type(reason).__name__}")
-              if isinstance(reason, socket.gaierror):
-                  print(f"NETWORK_DIAGNOSIS: DNS resolution failure (errno={reason.errno})")
-              elif isinstance(reason, (TimeoutError, socket.timeout)):
-                  print("NETWORK_DIAGNOSIS: Connection or response timed out")
-              elif isinstance(reason, ConnectionRefusedError):
-                  print("NETWORK_DIAGNOSIS: Remote connection refused")
-              elif isinstance(reason, OSError):
-                  print(f"NETWORK_DIAGNOSIS: Operating-system network error (errno={reason.errno})")
-              else:
-                  print("NETWORK_DIAGNOSIS: URL/network layer failure; inspect reason type above")
-              sys.exit(1)
-
-          except Exception as error:
-              elapsed = round((time.monotonic() - started) * 1000)
-              print(f"ELAPSED_MS: {elapsed}")
-              print(f"UNEXPECTED_ERROR_TYPE: {type(error).__name__}")
-              print("NETWORK_DIAGNOSIS: Unexpected error during request or response parsing")
+          except Exception as exc:
+              print(f"HTTP_RESULT: failed ({type(exc).__name__}; {str(exc)[:180]})")
+              print(f"HTTP_ELAPSED_MS: {round((time.monotonic()-http_started)*1000)}")
               sys.exit(1)
           PY
